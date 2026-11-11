@@ -195,7 +195,8 @@ class SpliceAI:
                     offset = k - half
                     out.append({
                         "SYMBOL": name,
-                        "pos": pos + (-offset if minus else offset),
+                        # y is back in genomic order, so offsets are genomic
+                        "pos": pos + offset,
                         "offset": offset,
                         "acceptor": round(float(y[k, 1]), 3),
                         "donor": round(float(y[k, 2]), 3),

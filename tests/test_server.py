@@ -117,3 +117,39 @@ def test_stale_cache_is_not_served(server, tmp_path):
     assert other.get("chr9-128504906-T-G") is None
     assert other.stale_rows() >= 1
     other.close()
+
+
+@pytest.mark.parametrize("variant,rows", [
+    ("chr1-100-A-C,G", 2),          # multi-allelic
+    ("chr1-100-a-c", 1),            # lower case
+    ("chr1-100-A>C", 1),            # A>C form
+    (" chr1:100:A:C ", 1),          # padding and colons
+])
+def test_repeat_request_returns_the_same_rows(server, variant, rows):
+    """Rows are cached per allele; the lookup has to use the same key, or the
+    repeat of anything but a canonical string comes back empty."""
+    from fastspliceai.api import parse_variant
+    url, engine, _ = server
+
+    def score(variants, **kw):
+        engine.calls.append(list(variants))
+        out = []
+        for v in map(parse_variant, variants):
+            out += [{"#CHROM": v.chrom, "POS": v.pos, "REF": v.ref, "ALT": a,
+                     "DS_DL": 0.5} for a in v.alts]
+        return pd.DataFrame(out)
+    engine.score = score
+
+    first = _post(url, {"variants": [variant]})
+    second = _post(url, {"variants": [variant]})
+    assert first["rows"] == second["rows"] == rows
+    assert second["scored"] == 0 and len(engine.calls) == 1
+    assert sorted(r["ALT"] for r in second["results"]) == sorted(
+        r["ALT"] for r in first["results"])
+
+
+def test_unparseable_variant_is_a_400(server):
+    url, _, _ = server
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        _post(url, {"variants": ["not a variant"]})
+    assert exc.value.code == 400

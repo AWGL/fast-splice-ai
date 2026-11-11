@@ -111,20 +111,23 @@ class _Handler(BaseHTTPRequestHandler):
             variants = req["variants"]
             if isinstance(variants, str):
                 variants = [variants]
+            if not isinstance(variants, list):
+                raise ValueError('"variants" must be a list or a string')
             if not variants or len(variants) > MAX_VARIANTS:
                 raise ValueError("1..{} variants".format(MAX_VARIANTS))
+            keys = _allele_keys(variants)
         except Exception as exc:
             return self._send(400, {"error": str(exc)})
 
         t0 = time.perf_counter()
         rows, todo, cached = [], [], 0
-        for v in variants:
+        for v in keys:
             # a cached row was stored without the profile, so skip the cache
             # when it is asked for rather than silently returning less
-            hit = (self.cache.get(str(v))
+            hit = (self.cache.get(v)
                    if self.cache is not None and not all_scores else None)
             if hit is None:
-                todo.append(str(v))
+                todo.append(v)
             else:
                 cached += 1
                 rows.extend(hit)
@@ -152,7 +155,7 @@ class _Handler(BaseHTTPRequestHandler):
                 rows.extend(df.to_dict("records"))
             if self.cache is not None:
                 # cache the empty list too, so unscoreable variants stay cheap
-                self.cache.put_many([(v, scored.get(_norm(v), [])) for v in todo])
+                self.cache.put_many([(v, scored.get(v, [])) for v in todo])
 
         if fields is not None:
             rows = [{k: r[k] for k in fields if k in r} for r in rows]
@@ -162,8 +165,29 @@ class _Handler(BaseHTTPRequestHandler):
                          "results": rows})
 
 
-def _norm(v):
-    return str(v).replace(":", "-")
+def _allele_keys(variants):
+    """One canonical 'chrom-pos-REF-ALT' per allele, in order, without repeats.
+
+    The cache is read and written under these, and they are what the engine is
+    asked to score, so the key a row is stored under is always the key it is
+    looked up by - whatever separators, case or multi-allelic form came in.
+    Raises ValueError for anything that cannot be parsed.
+    """
+    from .api import parse_variant
+
+    keys = []
+    for raw in variants:
+        try:
+            v = parse_variant(raw)
+            for alt in v.alts:
+                key = "{}-{}-{}-{}".format(v.chrom, v.pos, v.ref, alt)
+                back = parse_variant(key)          # must survive the round trip
+                if (back.chrom, back.pos, back.ref, back.alts) != (v.chrom, v.pos, v.ref, [alt]):
+                    raise ValueError
+                keys.append(key)
+        except (ValueError, TypeError, KeyError):
+            raise ValueError("cannot parse variant {!r}".format(raw)) from None
+    return list(dict.fromkeys(keys))
 
 
 def serve(engine, host="127.0.0.1", port=8722, cache=None, max_queue=32):

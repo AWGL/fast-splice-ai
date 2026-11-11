@@ -223,3 +223,61 @@ def test_lof_note_ties_truncating_to_the_counted_outcomes():
     # the ignored count comes last and is separated from the counted set
     assert note.index("of them in-frame") < note.index("not counted")
     assert '"; {} weaker outcome' in note
+
+
+def test_in_frame_indel_keeping_the_native_stop_is_not_a_premature_stop(tmp_path):
+    """An indel shifts every base after it in the spliced sequence.
+
+    Mapping the mutant stop back to the genome with reference exon lengths put
+    it three bases off the annotated stop, so every in-frame indel was reported
+    as a premature stop.
+    """
+    from pyfaidx import Fasta
+    from fastspliceai.sai10k.protein import _consequence, _spliced, _cds_offset, _genomic_at
+
+    fa = Fasta(str(_synthetic_gene(tmp_path)), rebuild=False)
+    tx, ex = _FakeTx(), [(101, 130), (201, 230), (301, 360)]
+    tx.exons = ex
+    tx.cdsStart, tx.cdsEnd = 100, 360
+    wt_seq, _ = _spliced(fa, "chr1", ex, "+")
+    off = _cds_offset(tx, ex, "+")
+    wt_aa, _ = translate(wt_seq[off:])
+    wt = (wt_aa, _genomic_at(ex, "+", off + (len(wt_aa) - 1) * 3))
+
+    for var in ((205, "A", "AAAA"), (205, "AAAA", "A")):
+        res = _consequence(fa, tx, ex, ex, var, wt)
+        assert res["disruptive"] is False and "ptc" not in res, (var, res)
+
+    # a deletion running from the intron into exon 2 takes exonic bases with it
+    res = _consequence(fa, tx, ex, ex, (199, "NNAAA", "N"), wt)
+    assert res["disruptive"] is False and "ptc" not in res, res
+    assert res["aaseq"].count("K") < 10 or "K" not in res["aaseq"]
+
+    # control: a 1bp insertion really does move the stop
+    res = _consequence(fa, tx, ex, ex, (205, "A", "AA"), wt)
+    assert res["disruptive"] is True, res
+
+
+def test_frameshift_sized_event_outside_the_cds_is_not_lof(tmp_path):
+    """Size alone must not override a translation that shows no coding change:
+    skipping a 31bp 5'UTR exon is not a frameshift of anything."""
+    from fastspliceai.sai10k import build_exon_table
+
+    fa = _synthetic_gene(tmp_path)
+    gp = pd.DataFrame([{
+        "name": "tx", "chrom": "chr1", "strand": "+", "txStart": 100, "txEnd": 360,
+        "cdsStart": 200, "cdsEnd": 360, "exonCount": 3,
+        "exonStarts": "100,200,300,", "exonEnds": "131,230,360,",
+        "name2": "G", "exonFrames": "-1,0,0,"}])
+    exons = build_exon_table(gp)
+    df = pd.DataFrame([{
+        "name": "tx", "POS": 132, "REF": "N", "ALT": "A",
+        "Any_splicing_aberration": "YES", "Exon_skipping": "YES",
+        "Lost_exons": "1", "Lost_exons_combined_size": 31,
+        "Pseudoexon_activation": "NO", "Intron_retention": "NO",
+        "bp_5prime": 0, "bp_3prime": 0, "Consequence": "Exon 1 skipping (31bp)",
+        "Predicted_outcomes": [{"event": "exon skipping", "bp": 31, "frameshift": True,
+                                "score": 0.9, "exon": 1}]}])
+    out = predict(df, exons, str(fa)).iloc[0]
+    assert out["Protein_consequence"] == "does not affect coding region"
+    assert out["Predicted_LOF"] == "NO", out["LOF_note"]

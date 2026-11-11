@@ -171,27 +171,73 @@ def _affected_exon(row, ex):
 
 def _spliced(fa, chrom, exons, strand, variant=None):
     """Concatenate exons in transcript order, applying the variant if inside."""
+    full, junctions, _ = _spliced_edit(fa, chrom, exons, strand, variant)
+    return full, junctions
+
+
+def _spliced_edit(fa, chrom, exons, strand, variant=None):
+    """As _spliced(), plus where the variant changed the sequence.
+
+    The third value is None, or (start, ref_len, alt_len): the variant replaces
+    ref_len bases at `start` of the *reference* spliced sequence (transcript
+    orientation) with alt_len bases. An indel shifts everything after it, so
+    positions in the mutant sequence need this to be mapped back to the genome.
+    """
     parts, junctions, total = [], [], 0
+    edit, done = None, 0
     for s, e in sorted(exons, key=lambda p: p[0]):
         seq = fa[chrom][s - 1:e].seq.upper()
         if variant is not None:
             pos, ref, alt = variant
-            if s <= pos <= e:
-                off = pos - s
-                if seq[off:off + len(ref)] != ref.upper():
-                    return None, None
-                seq = seq[:off] + alt.upper() + seq[off + len(ref):]
+            ref, alt = ref.upper(), alt.upper()
+            end = pos + len(ref) - 1
+            if pos <= e and end >= s:                      # overlaps this exon
+                if edit is not None:
+                    return None, None, None                # spans two exons
+                if s <= pos and end <= e:
+                    off = pos - s
+                    if seq[off:off + len(ref)] != ref:
+                        return None, None, None
+                    seq = seq[:off] + alt + seq[off + len(ref):]
+                    edit = (done + off, len(ref), len(alt))
+                elif len(alt) == 1 and len(ref) > 1 and alt == ref[0]:
+                    # a deletion running across the exon boundary: remove the
+                    # exonic bases it takes (its first base is padding, kept)
+                    lo, hi = max(pos + 1, s), min(end, e)
+                    if lo <= hi:
+                        if seq[lo - s:hi - s + 1] != ref[lo - pos:hi - pos + 1]:
+                            return None, None, None
+                        seq = seq[:lo - s] + seq[hi - s + 1:]
+                        edit = (done + lo - s, hi - lo + 1, 0)
+                else:
+                    return None, None, None
+        done += e - s + 1
         parts.append(seq)
     full = "".join(parts)
     if strand == "-":
         full = _rc(full)
         lengths = [len(p) for p in reversed(parts)]
+        if edit is not None:
+            edit = (done - edit[0] - edit[1], edit[1], edit[2])
     else:
         lengths = [len(p) for p in parts]
     for n in lengths[:-1]:
         total += n
         junctions.append(total)
-    return full, junctions
+    return full, junctions, edit
+
+
+def _ref_index(idx, edit):
+    """Reference spliced-sequence index of mutant index idx; None if the base
+    exists only in the variant allele."""
+    if edit is None:
+        return idx
+    start, ref_len, alt_len = edit
+    if idx < start + min(ref_len, alt_len):
+        return idx
+    if idx >= start + alt_len:
+        return idx + ref_len - alt_len
+    return None
 
 
 def _genomic_at(exons, strand, idx):
@@ -225,7 +271,7 @@ def _consequence(fa, tx, ex, alt_ex, var, wt):
     wt_aa, wt_stop_pos = wt
     if alt_ex is None:
         return {"note": "cannot determine", "disruptive": None}
-    mt_seq, junc = _spliced(fa, tx.chrom, alt_ex, tx.strand, var)
+    mt_seq, junc, edit = _spliced_edit(fa, tx.chrom, alt_ex, tx.strand, var)
     if mt_seq is None:
         return {"note": "reference mismatch", "disruptive": None}
     mt_off = _cds_offset(tx, alt_ex, tx.strand)
@@ -233,6 +279,10 @@ def _consequence(fa, tx, ex, alt_ex, var, wt):
         # the exon carrying the annotated ATG is gone; there is no ORF left to
         # translate, which is a null however you read it
         return {"note": "native start or stop is lost", "disruptive": True}
+    # _cds_offset counts reference bases; an indel upstream of the start codon
+    # moves it in the mutant sequence
+    if edit is not None and mt_off >= edit[0] + edit[1]:
+        mt_off += edit[2] - edit[1]
 
     mt_aa, stopped = translate(mt_seq[mt_off:])
     i = 0
@@ -252,7 +302,11 @@ def _consequence(fa, tx, ex, alt_ex, var, wt):
     # any in-frame deletion shortens the protein while still using the native
     # stop codon. The question is whether the codon the ribosome terminates on
     # is the annotated one, so compare where it actually sits in the genome.
-    mt_stop_pos = _genomic_at(alt_ex, tx.strand, mt_off + (len(mt_aa) - 1) * 3)
+    # (mapped through the variant: an indel shifts every later base, and without
+    # that an in-frame indel always looked like a new stop)
+    stop_idx = _ref_index(mt_off + (len(mt_aa) - 1) * 3, edit)
+    mt_stop_pos = (_genomic_at(alt_ex, tx.strand, stop_idx)
+                   if stop_idx is not None else None)
     if wt_stop_pos is not None and mt_stop_pos == wt_stop_pos:
         out["disruptive"] = False                  # in-frame, native stop kept
         return out
@@ -343,9 +397,12 @@ def predict(df, exons, fasta):
         for o in rivals:
             res = _run(exons_for_outcome(o, row, tx, ex))
             hit = res.get("disruptive")
-            # a frameshift is disruptive whatever the reconstruction said, but
-            # an outcome we could not rebuild is unknown, not harmless
-            if o["frameshift"] or hit is True:
+            # The translation decides when there is one: an event whose size
+            # is not a multiple of three is harmless if it lies outside the
+            # coding region (a UTR exon). Only when the outcome could not be
+            # rebuilt does the size stand in - a frameshift is then assumed
+            # disruptive, and anything else is unknown, not harmless.
+            if hit is True or (hit is None and o["frameshift"]):
                 n_bad += 1
                 if hit is True and not o["frameshift"] and "ptc" in res:
                     truncating += 1

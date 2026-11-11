@@ -97,3 +97,28 @@ def test_partial_shift_outcomes_follow_their_own_site():
     row.update({"bp_5prime": 6, "bp_3prime": -6})
     outs = _outcomes(row)
     assert sorted((o["event"], o["bp"]) for o in outs) == [("acceptor shift", 6), ("donor shift", 6)]
+
+
+def test_repeated_vcf_ids_do_not_drop_variants():
+    """Most VCFs carry "." in the ID column; rows must not be grouped on it."""
+    ex = build_exon_table(load_genepred(HERE / "data" / "refseq_brca_hg19.txt"))
+    v = parse_spliceai_vcf(HERE / "data" / "sai10k_example.vcf")
+    want = classify(v, ex)
+    v["ID"] = "."
+    got = classify(v, ex)
+    assert len(got) == len(want) == 10
+    assert list(got["POS"]) == list(want["POS"])
+    assert list(got["Consequence"]) == list(want["Consequence"])
+
+
+def test_primary_shift_outcome_carries_its_own_geometry():
+    """A called cryptic shift must be translated as that shift, not as whichever
+    event the row lists first, so it needs the exon and the moved boundary."""
+    ex = build_exon_table(load_genepred(HERE / "data" / "refseq_brca_hg19.txt"))
+    got = classify(parse_spliceai_vcf(HERE / "data" / "sai10k_example.vcf"), ex)
+    shifts = [(r, o) for _, r in got.iterrows() for o in r["Predicted_outcomes"]
+              if o["event"] in ("acceptor shift", "donor shift")]
+    assert shifts
+    for r, o in shifts:
+        assert o["exon"] == r["eNum"]
+        assert o["new_pos"] in (r["GEO_AG"], r["GEO_DG"])

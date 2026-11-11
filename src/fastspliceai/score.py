@@ -193,7 +193,8 @@ def all_non_zero_scores(y_ref, y_alt, pos, cov, minus, threshold=MIN_SCORE):
     for i in keep:
         offset = int(i) - half
         out.append({
-            "pos": pos + (-offset if minus else offset),
+            # the arrays are in genomic order on both strands (see _forward)
+            "pos": pos + offset,
             "offset": offset,
             "RA": round(float(y_ref[i, 1]), 3), "RD": round(float(y_ref[i, 2]), 3),
             "AA": round(float(y_alt[i, 1]), 3), "AD": round(float(y_alt[i, 2]), 3),

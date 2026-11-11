@@ -193,3 +193,20 @@ def test_score_variants_one_shot(tables):
                         annotation=ann, transcripts=gp,
                         models=ROOT / "spliceai" / "models", distance=500)
     assert len(df) == 1 and df.iloc[0]["ALT"] == "C"
+
+
+def test_positions_are_genomic_on_the_minus_strand(sai):
+    """TUBB8 is on the minus strand. Window offsets are genomic on both strands,
+    so a reported position is always POS + offset - never mirrored."""
+    # exon 3 is 94555-94665: its donor is the low coordinate, its acceptor the high
+    ref = sai.score_reference("chr10", 94600)
+    assert ref.loc[ref["pos"] == 94555, "donor"].iloc[0] > 0.5
+    assert ref.loc[ref["pos"] == 94665, "acceptor"].iloc[0] > 0.5
+
+    # C>A at 94666 destroys that acceptor and creates one 7bp into the exon
+    r = sai.score(["chr10-94666-C-A"], all_scores=True).iloc[0]
+    assert r["POS"] + r["DP_AL"] == 94665 and r["POS"] + r["DP_AG"] == 94658
+    for site in r["ALL_NON_ZERO_SCORES"]:
+        assert site["pos"] == 94666 + site["offset"]
+    shift = [o for o in r["Predicted_outcomes"] if o["event"] == "acceptor shift"]
+    assert shift and all(o["new_pos"] == 94658 for o in shift)

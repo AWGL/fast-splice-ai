@@ -32,8 +32,12 @@ GEX_MIN, GEX_MAX = 25, 500
 
 
 def _genomic(r, offset):
-    """Delta positions are transcript-oriented; convert to a genomic coordinate."""
-    return int(r["POS"]) + (-offset if r["strand"] == -1 else offset)
+    """Genomic coordinate of a window offset.
+
+    Offsets are already genomic on both strands: the model output is reversed
+    back to genomic order for minus-strand transcripts, exactly as DP_* are.
+    """
+    return int(r["POS"]) + int(offset)
 
 
 def _outcomes(r):
@@ -68,8 +72,9 @@ def _outcomes(r):
     # a cryptic acceptor (bp_5prime) or donor (bp_3prime) shift, counted only for
     # the event it gives: into the exon a partial exon deletion, out of it (under
     # 251 bp) a partial intron retention - as classify() decides the two
-    for event, bp, into_exon, score in (("acceptor shift", r.get("bp_5prime"), 1, r["DS_AG"]),
-                                        ("donor shift", r.get("bp_3prime"), -1, r["DS_DG"])):
+    for event, bp, into_exon, score, geo in (
+            ("acceptor shift", r.get("bp_5prime"), 1, r["DS_AG"], r.get("GEO_AG")),
+            ("donor shift", r.get("bp_3prime"), -1, r["DS_DG"], r.get("GEO_DG"))):
         n = int(bp or 0)
         if n == 0:
             continue
@@ -78,8 +83,14 @@ def _outcomes(r):
         else:
             fired = r["Partial_intron_retention"] == "YES" and abs(n) < 251
         if fired:
-            outs.append({"event": event, "bp": abs(n), "frameshift": abs(n) % 3 != 0,
-                         "score": float(score)})
+            o = {"event": event, "bp": abs(n), "frameshift": abs(n) % 3 != 0,
+                 "score": float(score)}
+            # the moved boundary, so the shift itself is what gets translated
+            # rather than whichever event the row lists first
+            if pd.notna(geo) and pd.notna(r.get("eNum")):
+                o.update({"exon": int(r["eNum"]), "site": event.split()[0],
+                          "new_pos": int(geo)})
+            outs.append(o)
 
     # 2. alternatives the variant could plausibly produce instead
     cands = r.get("CANDIDATES")
@@ -246,6 +257,9 @@ def _closest_exon(variants, exons):
     col = ("SYMBOL_refseq" if variants["SYMBOL"].iloc[0].startswith("RefSeqTx-")
            else "SYMBOL_gene")
     v = variants.copy()
+    # one group per input row: the VCF ID is not unique (it is usually "."), and
+    # grouping on it kept only the variant nearest an exon for each gene
+    v["_row"] = np.arange(len(v))
     v["chrom_nochr"] = v["#CHROM"].astype(str).str.replace("^chr", "", regex=True)
 
     wanted = set(v["chrom_nochr"] + "\x00" + v["SYMBOL"])
@@ -267,8 +281,8 @@ def _closest_exon(variants, exons):
     m["dist_exon_end"] = pos - m["eEnd"]
     m["exonic"] = np.where((m["dist_exon_start"] > 0) & (m["dist_exon_end"] < 0), "yes", "no")
     m["dist_exon_closest_abs"] = np.minimum(m["dist_exon_start"].abs(), m["dist_exon_end"].abs())
-    best = m.groupby(["ID", "SYMBOL"])["dist_exon_closest_abs"].transform("min")
-    m = m[m["dist_exon_closest_abs"] == best].copy()
+    best = m.groupby("_row")["dist_exon_closest_abs"].transform("min")
+    m = m[m["dist_exon_closest_abs"] == best].drop(columns="_row").copy()
     m["d_from_exon"] = np.select(
         [(m["dist_exon_start"] <= 0) & (m["dist_exon_end"] < 0),
          (m["dist_exon_start"] > 0) & (m["dist_exon_end"] >= 0)],
