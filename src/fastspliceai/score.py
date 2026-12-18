@@ -254,8 +254,14 @@ def get_delta_scores(record, ann, ensemble, dist_var=50, mask=0, ref_cache=None,
     if seq[wid // 2 : wid // 2 + len(ref)].upper() != ref.upper():
         logger.warning("Skipping record (ref does not match fasta): %s", record)
         return out
-    if len(ref) > 2 * dist_var:
-        logger.warning("Skipping record (ref too long): %s", record)
+    # _align_indel puts the alt scores back on the reference grid by the ref
+    # length, which needs the alt window to reach past the removed bases. It
+    # only does for a ref of at most dist_var + 1: a longer deletion came out
+    # with zeros in place of real scores next to the variant (a false loss) and
+    # a longer delins raised.
+    if len(ref) > dist_var + 1:
+        logger.warning("Skipping record (ref of %d bases is too long for the "
+                       "%d base window): %s:%s", len(ref), dist_var, chrom, pos)
         return out
 
     if ref_cache is None:
